@@ -95,15 +95,9 @@ export class WorkflowEditorProvider {
       }
       vscode.commands.executeCommand('setContext', 'workflowEditorFocus', this._panel.active);
 
-      // When panel becomes visible, reload current file only if it changed and (if webview is dirty) user confirms
+      // Check for changes that may have occurred while the panel was hidden.
       if (this._panel.visible && this._currentFileUri && this._isWebviewReady) {
-        if (this._reloadOnFocusTimeout) {
-          clearTimeout(this._reloadOnFocusTimeout);
-        }
-        this._reloadOnFocusTimeout = setTimeout(() => {
-          this._reloadOnFocusTimeout = undefined;
-          this._reloadIfChangedOnFocus();
-        }, 150);
+        this._scheduleReload();
       }
     };
     updateFocusContext();
@@ -135,8 +129,7 @@ export class WorkflowEditorProvider {
             }
             return;
           case 'dirtyState':
-            // Response to requestDirtyState: reload only if user confirms when dirty
-            this._handleDirtyStateResponse(message.isDirty === true);
+            await this._handleDirtyStateResponse(message.requestId, message.isDirty === true);
             return;
         }
       },
@@ -148,17 +141,25 @@ export class WorkflowEditorProvider {
     vscode.window.onDidChangeActiveColorTheme(() => {
       this._sendTheme();
     }, null, this._disposables);
+
+    vscode.workspace.onDidChangeTextDocument((event) => {
+      if (event.contentChanges.length > 0 &&
+          event.document.uri.toString() === this._currentFileUri?.toString()) {
+        this._scheduleReload();
+      }
+    }, null, this._disposables);
   }
 
   private _pendingFile: vscode.Uri | undefined;
   private _isWebviewReady: boolean = false;
   /** When set, Save writes directly to this file instead of showing Save As dialog. */
   private _currentFileUri: vscode.Uri | undefined;
-  private _reloadOnFocusTimeout: ReturnType<typeof setTimeout> | undefined;
+  private _reloadTimeout: ReturnType<typeof setTimeout> | undefined;
   /** Last content sent to webview (to avoid reload when file unchanged). */
   private _lastLoadedContent: string | undefined;
-  /** Last known file mtime (to detect external changes). */
-  private _lastLoadedMtime: number | undefined;
+  private _reloadRequest: { id: number; uri: string } | undefined;
+  private _nextReloadRequestId = 0;
+  private _disposed = false;
 
   public static getInstance(): WorkflowEditorProvider | undefined {
     return WorkflowEditorProvider._activeInstance;
@@ -177,20 +178,19 @@ export class WorkflowEditorProvider {
   }
 
   public async loadFile(uri: vscode.Uri) {
+    if (this._currentFileUri?.toString() !== uri.toString()) {
+      this._reloadRequest = undefined;
+      this._lastLoadedContent = undefined;
+    }
     this._currentFileUri = uri;
     this._panel.title = path.basename(uri.fsPath);
     try {
       const document = await vscode.workspace.openTextDocument(uri);
+      if (this._disposed || this._currentFileUri?.toString() !== uri.toString()) return;
       const content = document.getText();
       const filename = path.basename(uri.fsPath);
 
       this._lastLoadedContent = content;
-      try {
-        const stat = await vscode.workspace.fs.stat(uri);
-        this._lastLoadedMtime = stat.mtime;
-      } catch {
-        this._lastLoadedMtime = undefined;
-      }
 
       // If webview is ready, send immediately; otherwise store as pending
       if (this._isWebviewReady) {
@@ -208,46 +208,52 @@ export class WorkflowEditorProvider {
     }
   }
 
-  /**
-   * Called when panel becomes visible: only reload if file actually changed;
-   * if webview has unsaved changes, prompt before discarding.
-   */
-  private async _reloadIfChangedOnFocus(): Promise<void> {
+  private _scheduleReload(): void {
+    if (this._reloadTimeout) clearTimeout(this._reloadTimeout);
+    this._reloadTimeout = setTimeout(() => {
+      this._reloadTimeout = undefined;
+      void this._reloadIfChanged();
+    }, 250);
+  }
+
+  private async _reloadIfChanged(): Promise<void> {
     const uri = this._currentFileUri;
-    if (!uri) return;
+    if (!uri || !this._isWebviewReady || this._reloadRequest) return;
+    let request: { id: number; uri: string } | undefined;
     try {
       const document = await vscode.workspace.openTextDocument(uri);
-      const currentContent = document.getText();
-
-      const contentUnchanged = this._lastLoadedContent !== undefined && currentContent === this._lastLoadedContent;
-      let mtimeUnchanged = true;
-      try {
-        const stat = await vscode.workspace.fs.stat(uri);
-        mtimeUnchanged = this._lastLoadedMtime !== undefined && stat.mtime === this._lastLoadedMtime;
-      } catch {
-        // If stat fails, rely on content check only
+      if (this._disposed || this._currentFileUri?.toString() !== uri.toString() ||
+          this._reloadRequest || document.getText() === this._lastLoadedContent) return;
+      request = { id: ++this._nextReloadRequestId, uri: uri.toString() };
+      this._reloadRequest = request;
+      const delivered = await this._panel.webview.postMessage({ command: 'requestDirtyState', requestId: request.id });
+      if (!delivered && this._reloadRequest === request) {
+        this._reloadRequest = undefined;
+        vscode.window.showErrorMessage('Failed to update the Workflow Editor preview.');
       }
-      if (contentUnchanged && mtimeUnchanged) {
-        return;
-      }
-
-      this._panel.webview.postMessage({ command: 'requestDirtyState' });
     } catch (error) {
+      if (request && this._reloadRequest === request) this._reloadRequest = undefined;
       vscode.window.showErrorMessage(`Failed to check file: ${error}`);
     }
   }
 
-  private async _handleDirtyStateResponse(isDirty: boolean): Promise<void> {
+  private async _handleDirtyStateResponse(requestId: number, isDirty: boolean): Promise<void> {
+    const request = this._reloadRequest;
     const uri = this._currentFileUri;
-    if (!uri) return;
+    if (!request || request.id !== requestId || !uri || uri.toString() !== request.uri) return;
     if (isDirty) {
       const choice = await vscode.window.showWarningMessage(
         'File was modified elsewhere. Discard your unsaved changes and reload?',
         'Discard',
         'Cancel'
       );
-      if (choice !== 'Discard') return;
+      if (choice !== 'Discard') {
+        if (this._reloadRequest === request) this._reloadRequest = undefined;
+        return;
+      }
     }
+    if (this._disposed || this._reloadRequest !== request || this._currentFileUri?.toString() !== request.uri) return;
+    this._reloadRequest = undefined;
     await this.loadFile(uri);
   }
 
@@ -284,11 +290,24 @@ export class WorkflowEditorProvider {
 
     if (fileUri) {
       try {
+        if (this._currentFileUri) {
+          const document = await vscode.workspace.openTextDocument(fileUri);
+          if (document.isDirty || document.getText() !== this._lastLoadedContent) {
+            vscode.window.showErrorMessage('The YAML file has unsaved or newer changes. Save it and reload the Workflow Editor before saving visual changes.');
+            return;
+          }
+        }
         const encoder = new TextEncoder();
         const data = encoder.encode(content);
         await vscode.workspace.fs.writeFile(fileUri, data);
+        this._reloadRequest = undefined;
+        this._lastLoadedContent = content;
         if (!this._currentFileUri) {
           this._currentFileUri = fileUri;
+          this._panel.title = path.basename(fileUri.fsPath);
+        }
+        if (this._currentFileUri.toString() === fileUri.toString()) {
+          this._panel.webview.postMessage({ command: 'fileSaved', content });
         }
         vscode.window.showInformationMessage(`Workflow saved to ${path.basename(fileUri.fsPath)}`);
       } catch (error) {
@@ -353,9 +372,10 @@ export class WorkflowEditorProvider {
   }
 
   public dispose() {
-    if (this._reloadOnFocusTimeout) {
-      clearTimeout(this._reloadOnFocusTimeout);
-      this._reloadOnFocusTimeout = undefined;
+    this._disposed = true;
+    if (this._reloadTimeout) {
+      clearTimeout(this._reloadTimeout);
+      this._reloadTimeout = undefined;
     }
     WorkflowEditorProvider._instances.delete(this);
     if (WorkflowEditorProvider._activeInstance === this) {

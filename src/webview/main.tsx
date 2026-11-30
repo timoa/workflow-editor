@@ -29,7 +29,10 @@ window.addEventListener('message', (event) => {
       window.dispatchEvent(new CustomEvent('vscode-undoRequest'))
       break
     case 'requestDirtyState':
-      window.dispatchEvent(new CustomEvent('vscode-requestDirtyState'))
+      window.dispatchEvent(new CustomEvent('vscode-requestDirtyState', { detail: { requestId: message.requestId } }))
+      break
+    case 'fileSaved':
+      window.dispatchEvent(new CustomEvent('vscode-fileSaved', { detail: { content: message.content } }))
       break
   }
 })

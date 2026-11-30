@@ -13,13 +13,13 @@ import { HiCog, HiFolderOpen, HiCode } from 'react-icons/hi'
 import { FaBroom, FaBug } from 'react-icons/fa'
 import { AddJobNode } from './components/AddJobNode'
 import { JobNode } from './components/JobNode'
-import { JobPropertyPanel } from './components/JobPropertyPanel'
+import { JobPropertyPanel, type JobPropertyPanelHandle } from './components/JobPropertyPanel'
 import { TriggerNode } from './components/TriggerNode'
 import { TriggerPropertyPanel } from './components/TriggerPropertyPanel'
 import { WorkflowPropertyPanel } from './components/WorkflowPropertyPanel'
 import { SourceCodeDialog } from './components/SourceCodeDialog'
 import { ConfirmDialog } from './components/ConfirmDialog'
-import { openWorkflowFromYaml, saveWorkflowToFile, getVscode, type OpenResult } from './lib/fileHandling'
+import { openWorkflowFromYaml, saveWorkflowToFile, getVscode, hasUnsavedWorkflowChanges, type OpenResult } from './lib/fileHandling'
 import { serializeWorkflow, mergeWorkflowIntoYaml } from './lib/serializeWorkflow'
 import { parseTriggers, triggersToOn } from './lib/triggerUtils'
 import { validateWorkflowYaml, type LintError } from '@/lib/workflowValidation'
@@ -67,7 +67,10 @@ function AppInner() {
   const [deleteJobId, setDeleteJobId] = useState<string | null>(null)
   const [deleteJobMessage, setDeleteJobMessage] = useState<string>('')
   const [currentFilename, setCurrentFilename] = useState<string>('workflow.yml')
+  const [loadedVersion, setLoadedVersion] = useState(0)
   const undoStackRef = useRef<Workflow[]>([])
+  const savedYamlRef = useRef<string | null>(null)
+  const jobPanelRef = useRef<JobPropertyPanelHandle>(null)
   const workflowNameInputRef = useRef<HTMLInputElement>(null)
   const isUpdatingWorkflowRef = useRef(false)
 
@@ -107,8 +110,11 @@ function AppInner() {
       const { content, filename } = event.detail
       const openResult: OpenResult = openWorkflowFromYaml(content)
       const { workflow: w, errors } = openResult
+      savedYamlRef.current = content
       undoStackRef.current = []
       setIsEditingWorkflowName(false)
+      setShowSourceDialog(false)
+      setLoadedVersion((version) => version + 1)
       isUpdatingWorkflowRef.current = true
       setWorkflow(w)
       setOriginalYaml(content)
@@ -276,7 +282,6 @@ function AppInner() {
     const contentToSave =
       originalYaml != null ? mergeWorkflowIntoYaml(originalYaml, workflow) : serializeWorkflow(workflow)
     saveWorkflowToFile(workflow, currentFilename, contentToSave)
-    setOriginalYaml(contentToSave)
   }, [workflow, originalYaml, currentFilename])
 
   const generateUniqueJobId = useCallback((existingIds: string[]): string => {
@@ -464,22 +469,24 @@ function AppInner() {
     return () => window.removeEventListener('vscode-undoRequest', handleUndo)
   }, [handleUndo])
 
-  // Respond to extension request for dirty state (before reload-on-focus)
   useEffect(() => {
-    const onRequestDirtyState = () => {
-      const currentYaml =
-        workflow != null
-          ? originalYaml != null
-            ? mergeWorkflowIntoYaml(originalYaml, workflow)
-            : serializeWorkflow(workflow)
-          : ''
-      const isDirty =
-        workflow != null && (originalYaml === null || currentYaml !== originalYaml)
-      getVscode()?.postMessage?.({ command: 'dirtyState', isDirty })
+    const onFileSaved = (event: CustomEvent<{ content: string }>) => {
+      savedYamlRef.current = event.detail.content
+      setOriginalYaml(event.detail.content)
     }
-    window.addEventListener('vscode-requestDirtyState', onRequestDirtyState)
-    return () => window.removeEventListener('vscode-requestDirtyState', onRequestDirtyState)
-  }, [workflow, originalYaml])
+    window.addEventListener('vscode-fileSaved', onFileSaved as EventListener)
+    return () => window.removeEventListener('vscode-fileSaved', onFileSaved as EventListener)
+  }, [])
+
+  useEffect(() => {
+    const onRequestDirtyState = (event: CustomEvent<{ requestId: number }>) => {
+      const isDirty = showSourceDialog || jobPanelRef.current?.hasPendingChanges() === true ||
+        hasUnsavedWorkflowChanges(workflow, originalYaml, savedYamlRef.current)
+      getVscode()?.postMessage?.({ command: 'dirtyState', requestId: event.detail.requestId, isDirty })
+    }
+    window.addEventListener('vscode-requestDirtyState', onRequestDirtyState as EventListener)
+    return () => window.removeEventListener('vscode-requestDirtyState', onRequestDirtyState as EventListener)
+  }, [workflow, originalYaml, showSourceDialog])
 
   const sourceDialogYaml = useMemo(() => {
     if (!workflow) return ''
@@ -719,6 +726,8 @@ function AppInner() {
         )}
         {effectiveSelectedJobId && workflow && !selectedTrigger && !showWorkflowProperties && (
           <JobPropertyPanel
+            key={loadedVersion}
+            ref={jobPanelRef}
             workflow={workflow}
             jobId={effectiveSelectedJobId}
             onWorkflowChange={(w) => {

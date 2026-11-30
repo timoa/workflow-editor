@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { openWorkflowFromYaml, validateWorkflow, getVscode, saveWorkflowToFile, requestOpenFile } from './fileHandling'
+import { openWorkflowFromYaml, validateWorkflow, getVscode, saveWorkflowToFile, requestOpenFile, hasUnsavedWorkflowChanges } from './fileHandling'
 import { serializeWorkflow } from './serializeWorkflow'
 import type { Workflow } from '@/types/workflow'
 
@@ -55,6 +55,25 @@ jobs:
     expect(result.errors).toEqual([])
     expect(result.workflow.name).toBe('Test')
     expect(result.workflow.jobs.build).toBeDefined()
+  })
+
+  describe('hasUnsavedWorkflowChanges', () => {
+    it('does not treat normalization or invalid YAML as visual edits', () => {
+      for (const yaml of ['# comment\non: push\njobs: {}\n', 'invalid: [yaml:']) {
+        const { workflow } = openWorkflowFromYaml(yaml)
+        expect(hasUnsavedWorkflowChanges(workflow, yaml, yaml)).toBe(false)
+      }
+    })
+
+    it('detects graph edits, source changes, and cleared workflows', () => {
+      const yaml = 'name: CI\non: push\njobs: {}\n'
+      const { workflow } = openWorkflowFromYaml(yaml)
+      expect(hasUnsavedWorkflowChanges({ ...workflow, name: 'Updated' }, yaml, yaml)).toBe(true)
+      const editedYaml = '# new comment\n' + yaml
+      expect(hasUnsavedWorkflowChanges(workflow, editedYaml, yaml)).toBe(true)
+      expect(hasUnsavedWorkflowChanges(null, null, yaml)).toBe(true)
+      expect(hasUnsavedWorkflowChanges(workflow, null, null)).toBe(true)
+    })
   })
 
   it('returns errors for invalid YAML', () => {
