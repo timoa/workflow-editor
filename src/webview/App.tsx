@@ -479,10 +479,10 @@ function AppInner() {
   }, [])
 
   useEffect(() => {
-    const onRequestDirtyState = (event: CustomEvent<{ requestId: number }>) => {
+    const onRequestDirtyState = (event: CustomEvent<{ requestId: number; revision: number }>) => {
       const isDirty = showSourceDialog || jobPanelRef.current?.hasPendingChanges() === true ||
         hasUnsavedWorkflowChanges(workflow, originalYaml, savedYamlRef.current)
-      getVscode()?.postMessage?.({ command: 'dirtyState', requestId: event.detail.requestId, isDirty })
+      getVscode()?.postMessage?.({ command: 'dirtyState', requestId: event.detail.requestId, revision: event.detail.revision, isDirty })
     }
     window.addEventListener('vscode-requestDirtyState', onRequestDirtyState as EventListener)
     return () => window.removeEventListener('vscode-requestDirtyState', onRequestDirtyState as EventListener)

@@ -129,7 +129,10 @@ export class WorkflowEditorProvider {
             }
             return;
           case 'dirtyState':
-            await this._handleDirtyStateResponse(message.requestId, message.isDirty === true);
+            await this._handleDirtyStateResponse(message.requestId, message.isDirty === true, message.revision);
+            return;
+          case 'reloadResult':
+            this._handleReloadResult(message.requestId, message.applied === true);
             return;
         }
       },
@@ -157,7 +160,7 @@ export class WorkflowEditorProvider {
   private _reloadTimeout: ReturnType<typeof setTimeout> | undefined;
   /** Last content sent to webview (to avoid reload when file unchanged). */
   private _lastLoadedContent: string | undefined;
-  private _reloadRequest: { id: number; uri: string } | undefined;
+  private _reloadRequest: { id: number; uri: string; content?: string } | undefined;
   private _nextReloadRequestId = 0;
   private _disposed = false;
 
@@ -177,7 +180,7 @@ export class WorkflowEditorProvider {
     this._panel.webview.postMessage({ command: 'undoRequest' });
   }
 
-  public async loadFile(uri: vscode.Uri) {
+  public async loadFile(uri: vscode.Uri, reload?: { requestId: number; revision: number }) {
     if (this._currentFileUri?.toString() !== uri.toString()) {
       this._reloadRequest = undefined;
       this._lastLoadedContent = undefined;
@@ -186,24 +189,35 @@ export class WorkflowEditorProvider {
     this._panel.title = path.basename(uri.fsPath);
     try {
       const document = await vscode.workspace.openTextDocument(uri);
-      if (this._disposed || this._currentFileUri?.toString() !== uri.toString()) return;
+      if (this._disposed || this._currentFileUri?.toString() !== uri.toString() ||
+          (reload && this._reloadRequest?.id !== reload.requestId)) return;
       const content = document.getText();
       const filename = path.basename(uri.fsPath);
 
-      this._lastLoadedContent = content;
+      if (reload && this._reloadRequest) {
+        this._reloadRequest.content = content;
+      } else {
+        this._lastLoadedContent = content;
+      }
 
       // If webview is ready, send immediately; otherwise store as pending
       if (this._isWebviewReady) {
-        this._panel.webview.postMessage({
+        const delivered = await this._panel.webview.postMessage({
           command: 'loadFile',
           content,
           filename,
+          ...(reload && { reload }),
         });
+        if (reload && !delivered && this._reloadRequest?.id === reload.requestId) {
+          this._reloadRequest = undefined;
+          vscode.window.showErrorMessage('Failed to update the Workflow Editor preview.');
+        }
       } else {
         // Store as pending - will be loaded when webview sends 'ready'
         this._pendingFile = uri;
       }
     } catch (error) {
+      if (reload && this._reloadRequest?.id === reload.requestId) this._reloadRequest = undefined;
       vscode.window.showErrorMessage(`Failed to load file: ${error}`);
     }
   }
@@ -237,10 +251,15 @@ export class WorkflowEditorProvider {
     }
   }
 
-  private async _handleDirtyStateResponse(requestId: number, isDirty: boolean): Promise<void> {
+  private async _handleDirtyStateResponse(requestId: number, isDirty: boolean, revision: number): Promise<void> {
     const request = this._reloadRequest;
     const uri = this._currentFileUri;
     if (!request || request.id !== requestId || !uri || uri.toString() !== request.uri) return;
+    if (!Number.isSafeInteger(revision) || revision < 0) {
+      this._reloadRequest = undefined;
+      vscode.window.showErrorMessage('Failed to update the Workflow Editor preview: invalid edit revision.');
+      return;
+    }
     if (isDirty) {
       const choice = await vscode.window.showWarningMessage(
         'File was modified elsewhere. Discard your unsaved changes and reload?',
@@ -253,8 +272,20 @@ export class WorkflowEditorProvider {
       }
     }
     if (this._disposed || this._reloadRequest !== request || this._currentFileUri?.toString() !== request.uri) return;
+    await this.loadFile(uri, { requestId, revision });
+  }
+
+  private _handleReloadResult(requestId: number, applied: boolean): void {
+    const request = this._reloadRequest;
+    if (!request || request.id !== requestId || request.content === undefined ||
+        this._currentFileUri?.toString() !== request.uri) return;
     this._reloadRequest = undefined;
-    await this.loadFile(uri);
+    if (!applied) {
+      vscode.window.showWarningMessage('Workflow Editor preview reload skipped because the visual editor was used during the update.');
+      return;
+    }
+    this._lastLoadedContent = request.content;
+    this._scheduleReload();
   }
 
   private async _handleOpenFile() {
@@ -300,13 +331,13 @@ export class WorkflowEditorProvider {
         const encoder = new TextEncoder();
         const data = encoder.encode(content);
         await vscode.workspace.fs.writeFile(fileUri, data);
-        this._reloadRequest = undefined;
-        this._lastLoadedContent = content;
         if (!this._currentFileUri) {
           this._currentFileUri = fileUri;
           this._panel.title = path.basename(fileUri.fsPath);
         }
         if (this._currentFileUri.toString() === fileUri.toString()) {
+          this._reloadRequest = undefined;
+          this._lastLoadedContent = content;
           this._panel.webview.postMessage({ command: 'fileSaved', content });
         }
         vscode.window.showInformationMessage(`Workflow saved to ${path.basename(fileUri.fsPath)}`);
