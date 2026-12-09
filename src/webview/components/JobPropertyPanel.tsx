@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState, useRef, useEffect } from 'react'
+import { useCallback, useMemo, useState, useRef, useEffect, useImperativeHandle, type Ref } from 'react'
 import type { Workflow, WorkflowJob, WorkflowStep } from '@/types/workflow'
 import { isReusableCallerJob } from '@/types/workflow'
 import {
@@ -37,6 +37,11 @@ interface JobPropertyPanelProps {
   onWorkflowChange: (workflow: Workflow) => void
   onClose: () => void
   onDeleteJob?: (jobId: string) => void
+  ref?: Ref<JobPropertyPanelHandle>
+}
+
+export interface JobPropertyPanelHandle {
+  hasPendingChanges: () => boolean
 }
 
 export function JobPropertyPanel({
@@ -45,6 +50,7 @@ export function JobPropertyPanel({
   onWorkflowChange,
   onClose,
   onDeleteJob,
+  ref,
 }: JobPropertyPanelProps) {
   const job = workflow.jobs[jobId]
 
@@ -139,6 +145,10 @@ export function JobPropertyPanel({
   const [customMatrixName, setCustomMatrixName] = useState('')
   const [customMatrixValues, setCustomMatrixValues] = useState('')
   const dropdownRef = useRef<HTMLDivElement>(null)
+
+  useImperativeHandle(ref, () => ({
+    hasPendingChanges: () => runDialogStepIndex !== null || customMatrixName !== '' || customMatrixValues !== '',
+  }), [runDialogStepIndex, customMatrixName, customMatrixValues])
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
