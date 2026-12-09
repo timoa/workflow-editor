@@ -1,3 +1,10 @@
+## [1.2.61](https://github.com/timoa/workflow-editor/compare/v1.2.60...v1.2.61) (2026-12-09)
+
+
+### Bug Fixes
+
+* **deps:** patch 3 transitive advisories (cross-spawn, terser, minimatch) ([#277](https://github.com/timoa/workflow-editor/issues/277)) ([c06d77f](https://github.com/timoa/workflow-editor/commit/c06d77f001a08a75ea5c2e7b75a27d3c2162d445))
+
 ## [1.2.60](https://github.com/timoa/workflow-editor/compare/v1.2.59...v1.2.60) (2026-11-17)
 
 
