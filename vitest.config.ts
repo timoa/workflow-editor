@@ -6,6 +6,7 @@ export default defineConfig({
   plugins: [react()],
   test: {
     environment: 'node',
+    alias: { vscode: path.resolve(__dirname, './src/test/vscodeMock.ts') },
     include: ['src/**/*.test.ts', 'src/**/*.test.tsx'],
     exclude: ['src/test/e2e/**'],
     server: {

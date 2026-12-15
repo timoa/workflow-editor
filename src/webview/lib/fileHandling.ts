@@ -1,5 +1,5 @@
 import { parseWorkflow } from './parseWorkflow'
-import { serializeWorkflow } from './serializeWorkflow'
+import { mergeWorkflowIntoYaml, serializeWorkflow } from './serializeWorkflow'
 import type { Workflow } from '@/types/workflow'
 
 export interface VscodeApi {
@@ -24,6 +24,20 @@ export interface OpenResult {
 export function openWorkflowFromYaml(yamlContent: string): OpenResult {
   const { workflow, errors } = parseWorkflow(yamlContent)
   return { workflow, errors }
+}
+
+export function hasUnsavedWorkflowChanges(
+  workflow: Workflow | null,
+  originalYaml: string | null,
+  savedYaml: string | null,
+): boolean {
+  if (!workflow) return savedYaml !== null
+  if (savedYaml === null) return true
+  const currentYaml = originalYaml !== null
+    ? mergeWorkflowIntoYaml(originalYaml, workflow)
+    : serializeWorkflow(workflow)
+  const savedWorkflow = openWorkflowFromYaml(savedYaml).workflow
+  return currentYaml !== mergeWorkflowIntoYaml(savedYaml, savedWorkflow)
 }
 
 /**
